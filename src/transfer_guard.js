@@ -131,13 +131,27 @@ function sanitizeOriginList(origins = []) {
       valid.push(trimmed);
       continue;
     }
+    if (trimmed.includes("*")) {
+      throw new Error(`Wildcard CSP origin is not permitted: ${trimmed}`);
+    }
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "wss:") {
       throw new Error(`Unsupported CSP origin protocol: ${parsed.protocol}`);
     }
+    if (parsed.hostname.includes("*")) {
+      throw new Error(`Wildcard CSP hostname is not permitted: ${parsed.hostname}`);
+    }
     valid.push(parsed.origin);
   }
   return Array.from(new Set(valid));
+}
+
+function isWildcardCspSource(token) {
+  if (token === "*") return true;
+  if (/^(?:https?|wss?):\*$/i.test(token)) return true;
+  const withoutScheme = token.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const hostPart = withoutScheme.split("/")[0].split(":")[0];
+  return hostPart === "*" || hostPart.startsWith("*.");
 }
 
 /**
@@ -211,6 +225,9 @@ export function auditCspPolicy(headerValue) {
   const scriptSurfaces = [scriptTokens, scriptElemTokens, scriptAttrTokens];
   const execSurfaces = [...scriptSurfaces, workerTokens];
 
+  if (!directives.has("script-src") && !directives.has("default-src")) {
+    findings.push({ severity: "high", rule: "explicit-script-src", detail: "Set explicit script-src (or default-src) to prevent unrestricted script execution." });
+  }
   if (execSurfaces.some((tokens) => tokens.includes("'unsafe-eval'"))) {
     findings.push({ severity: "high", rule: "no-unsafe-eval", detail: "Avoid 'unsafe-eval'; disable eval-backed worker fallbacks instead." });
   }
@@ -220,14 +237,17 @@ export function auditCspPolicy(headerValue) {
   if (scriptSurfaces.some((tokens) => tokens.includes("'unsafe-hashes'"))) {
     findings.push({ severity: "medium", rule: "no-unsafe-hashes", detail: "Avoid 'unsafe-hashes' in script directives; move inline event handlers to external modules." });
   }
-  if (execSurfaces.some((tokens) => tokens.includes("data:"))) {
+  if (execSurfaces.some((tokens) => tokens.some((t) => t === "data:" || t.startsWith("data:")))) {
     findings.push({ severity: "high", rule: "no-data-script-or-worker", detail: "Disallow 'data:' in script and worker directives to prevent opaque-origin script execution." });
   }
-  if (scriptTokens.includes("blob:") || scriptElemTokens.includes("blob:")) {
-    findings.push({ severity: "medium", rule: "no-blob-script", detail: "Keep 'blob:' scoped to worker-src only; disallow 'blob:' in script-src and script-src-elem." });
+  if (execSurfaces.some((tokens) => tokens.some((t) => t === "filesystem:" || t.startsWith("filesystem:")))) {
+    findings.push({ severity: "high", rule: "no-filesystem-script-or-worker", detail: "Disallow 'filesystem:' in script and worker directives to prevent origin-filesystem script execution." });
   }
-  if (execSurfaces.some((tokens) => tokens.includes("*"))) {
-    findings.push({ severity: "high", rule: "no-wildcard-source", detail: "Wildcard '*' allows arbitrary external scripts or workers." });
+  if (scriptSurfaces.some((tokens) => tokens.some((t) => t === "blob:" || t.startsWith("blob:")))) {
+    findings.push({ severity: "medium", rule: "no-blob-script", detail: "Keep 'blob:' scoped to worker-src only; disallow 'blob:' in script-src, script-src-elem, and script-src-attr." });
+  }
+  if (execSurfaces.some((tokens) => tokens.some((t) => isWildcardCspSource(t)))) {
+    findings.push({ severity: "high", rule: "no-wildcard-source", detail: "Wildcards ('*', scheme:*, *.domain) allow arbitrary external scripts or workers." });
   }
   if ([...execSurfaces, connectTokens].some((tokens) => tokens.some((t) => t === "http:" || t === "ws:" || t.startsWith("http://") || t.startsWith("ws://")))) {
     findings.push({ severity: "medium", rule: "no-insecure-scheme", detail: "Use HTTPS/WSS origins instead of cleartext http:/ws: in script, worker, or connect directives." });
@@ -239,7 +259,7 @@ export function auditCspPolicy(headerValue) {
     findings.push({ severity: "medium", rule: "require-object-none", detail: "Set object-src 'none' to block plugin execution." });
   }
   const baseUriTokens = directives.get("base-uri") || [];
-  if (!directives.has("base-uri") || baseUriTokens.includes("*")) {
+  if (!directives.has("base-uri") || baseUriTokens.some((t) => isWildcardCspSource(t) || t === "http:" || t.startsWith("http://"))) {
     findings.push({ severity: "medium", rule: "require-base-uri", detail: "Set base-uri 'self' or 'none' to prevent <base> hijacking of relative worker URLs." });
   }
   if (!directives.has("frame-ancestors")) {
@@ -274,6 +294,15 @@ export function summarizeCspViolation(event) {
         return `blob:${u.origin}`.slice(0, 256);
       } catch {
         return "blob:";
+      }
+    }
+    if (lower.startsWith("filesystem:")) {
+      const inner = text.slice(11);
+      try {
+        const u = new URL(inner);
+        return `filesystem:${u.origin}`.slice(0, 256);
+      } catch {
+        return "filesystem:";
       }
     }
     try {

@@ -39,6 +39,7 @@ export class WorkerTransferPool {
   #size;
   #maxQueue;
   #maxBufferBytes;
+  #maxFences;
   #workerUrl;
   #workers = new Set();
   #terminating = new Set();
@@ -48,6 +49,7 @@ export class WorkerTransferPool {
   #inFlight = new Set();
   #nextId = 1;
   #closed = false;
+  #destroyPromise = null;
   #fences = new Map();
   #stats = {
     dispatched: 0,
@@ -58,6 +60,7 @@ export class WorkerTransferPool {
     aborted: 0,
     errors: 0,
     respawns: 0,
+    fencesEvicted: 0,
     bytesTransferred: 0,
     totalDurationMs: 0,
   };
@@ -66,6 +69,7 @@ export class WorkerTransferPool {
     size = 4,
     maxQueue = 256,
     maxBufferBytes = DEFAULT_MAX_BUFFER_BYTES,
+    maxFences = 256,
     workerUrl = DEFAULT_WORKER_URL,
   } = {}) {
     if (!Number.isInteger(size) || size < 1 || size > 32) {
@@ -77,9 +81,13 @@ export class WorkerTransferPool {
     if (!Number.isInteger(maxBufferBytes) || maxBufferBytes < 1) {
       throw new RangeError("WorkerTransferPool maxBufferBytes must be a positive integer");
     }
+    if (!Number.isInteger(maxFences) || maxFences < 1 || maxFences > 10000) {
+      throw new RangeError("WorkerTransferPool maxFences must be an integer between 1 and 10000");
+    }
     this.#size = size;
     this.#maxQueue = maxQueue;
     this.#maxBufferBytes = maxBufferBytes;
+    this.#maxFences = maxFences;
     this.#workerUrl = workerUrl;
     for (let i = 0; i < this.#size; i += 1) {
       this.#pushIdle(this.#spawnWorker());
@@ -87,12 +95,20 @@ export class WorkerTransferPool {
   }
 
   #getFence(key = "default") {
-    const normalized = String(key || "default");
+    const normalized = key === undefined || key === null || key === "" ? "default" : String(key);
     let fence = this.#fences.get(normalized);
-    if (!fence) {
-      fence = new RenderTokenFence();
+    if (fence) {
+      this.#fences.delete(normalized);
       this.#fences.set(normalized, fence);
+      return fence;
     }
+    if (this.#fences.size >= this.#maxFences) {
+      const oldestKey = this.#fences.keys().next().value;
+      this.#fences.delete(oldestKey);
+      this.#stats.fencesEvicted += 1;
+    }
+    fence = new RenderTokenFence();
+    this.#fences.set(normalized, fence);
     return fence;
   }
 
@@ -340,16 +356,21 @@ export class WorkerTransferPool {
       worker.on("message", onMessage);
       worker.on("error", onError);
       worker.on("exit", onExit);
-      worker.postMessage(
-        {
-          id: job.id,
-          bytes: job.safeCopy,
-          delayMs: job.delayMs,
-          simulateError: job.simulateError,
-          postIdleExitMs: job.postIdleExitMs,
-        },
-        [job.safeCopy.buffer],
-      );
+      try {
+        worker.postMessage(
+          {
+            id: job.id,
+            bytes: job.safeCopy,
+            delayMs: job.delayMs,
+            simulateError: job.simulateError,
+            postIdleExitMs: job.postIdleExitMs,
+          },
+          [job.safeCopy.buffer],
+        );
+      } catch (err) {
+        this.#stats.errors += 1;
+        settle(err, null, { replaceWorker: true });
+      }
     }
   }
 
@@ -362,9 +383,11 @@ export class WorkerTransferPool {
       poolSize: this.#size,
       maxQueue: this.#maxQueue,
       maxBufferBytes: this.#maxBufferBytes,
+      maxFences: this.#maxFences,
       activeWorkers: this.#inFlight.size,
       idleWorkers: this.#idle.length,
       queued: this.#queue.length,
+      activeFences: this.#fences.size,
       closed: this.#closed,
       ...this.#stats,
       totalDurationMs: Number(this.#stats.totalDurationMs.toFixed(3)),
@@ -399,6 +422,9 @@ export class WorkerTransferPool {
       "# HELP worker_pool_respawns_total Replacement workers spawned",
       "# TYPE worker_pool_respawns_total counter",
       `worker_pool_respawns_total ${s.respawns}`,
+      "# HELP worker_pool_fences_evicted_total Least-recently-used fence scopes evicted",
+      "# TYPE worker_pool_fences_evicted_total counter",
+      `worker_pool_fences_evicted_total ${s.fencesEvicted}`,
       "# HELP worker_pool_bytes_transferred_total Total bytes transferred to workers",
       "# TYPE worker_pool_bytes_transferred_total counter",
       `worker_pool_bytes_transferred_total ${s.bytesTransferred}`,
@@ -414,36 +440,45 @@ export class WorkerTransferPool {
       "# HELP worker_pool_queued_jobs Queued jobs awaiting an idle worker",
       "# TYPE worker_pool_queued_jobs gauge",
       `worker_pool_queued_jobs ${s.queued}`,
+      "# HELP worker_pool_fences_active Tracked latestOnly fenceKey scopes",
+      "# TYPE worker_pool_fences_active gauge",
+      `worker_pool_fences_active ${s.activeFences}`,
     ].join("\n");
   }
 
   async destroy() {
-    if (this.#closed) return;
+    if (this.#destroyPromise) {
+      return this.#destroyPromise;
+    }
     this.#closed = true;
-    while (this.#queue.length > 0) {
-      const pending = this.#queue.shift();
-      if (pending.signal && pending.onQueuedAbort) {
-        pending.signal.removeEventListener("abort", pending.onQueuedAbort);
-        pending.onQueuedAbort = null;
+    this.#destroyPromise = (async () => {
+      while (this.#queue.length > 0) {
+        const pending = this.#queue.shift();
+        if (pending.signal && pending.onQueuedAbort) {
+          pending.signal.removeEventListener("abort", pending.onQueuedAbort);
+          pending.onQueuedAbort = null;
+        }
+        if (!pending.settled) {
+          pending.settled = true;
+          pending.reject(new Error("WorkerTransferPool destroyed before job started"));
+        }
       }
-      if (!pending.settled) {
-        pending.settled = true;
-        pending.reject(new Error("WorkerTransferPool destroyed before job started"));
+      for (const active of Array.from(this.#inFlight)) {
+        if (active.forceReject) {
+          active.forceReject(new Error("WorkerTransferPool destroyed while job was in flight"));
+        }
       }
-    }
-    for (const active of Array.from(this.#inFlight)) {
-      if (active.forceReject) {
-        active.forceReject(new Error("WorkerTransferPool destroyed while job was in flight"));
+      for (const w of this.#workers) {
+        this.#detachIdleListeners(w);
       }
-    }
-    for (const w of this.#workers) {
-      this.#detachIdleListeners(w);
-    }
-    await Promise.all([
-      ...Array.from(this.#workers, (w) => w.terminate().catch(() => {})),
-      ...Array.from(this.#terminating),
-    ]);
-    this.#workers.clear();
-    this.#idle = [];
+      await Promise.all([
+        ...Array.from(this.#workers, (w) => w.terminate().catch(() => {})),
+        ...Array.from(this.#terminating),
+      ]);
+      this.#workers.clear();
+      this.#idle = [];
+      this.#fences.clear();
+    })();
+    return this.#destroyPromise;
   }
 }

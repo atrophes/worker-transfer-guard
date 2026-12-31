@@ -374,3 +374,66 @@ test("latestOnly supports independent fenceKey scopes without cross-channel canc
     await pool.destroy();
   }
 });
+
+test("auditCspPolicy catches filesystem:, wildcard subdomains/schemes, missing script-src, and buildStrictCspHeader rejects wildcards", () => {
+  const wildcardAudit = auditCspPolicy(
+    "script-src 'self' https://*.cdn.example.net filesystem: data:text/javascript; worker-src 'self' https:* filesystem:https://app.example.test; object-src 'none'; base-uri *.example.com; frame-ancestors 'none'",
+  );
+  assert.equal(wildcardAudit.ok, false);
+  const rules = new Set(wildcardAudit.findings.map((f) => f.rule));
+  assert.equal(rules.has("no-wildcard-source"), true);
+  assert.equal(rules.has("no-filesystem-script-or-worker"), true);
+  assert.equal(rules.has("no-data-script-or-worker"), true);
+  assert.equal(rules.has("require-base-uri"), true);
+
+  const emptyAudit = auditCspPolicy("");
+  assert.equal(emptyAudit.ok, false);
+  assert.equal(emptyAudit.findings.some((f) => f.rule === "explicit-script-src"), true);
+
+  assert.throws(
+    () => buildStrictCspHeader({ connectOrigins: ["https://*.example.com"] }),
+    /Wildcard CSP/,
+  );
+
+  const fsSummary = summarizeCspViolation({
+    effectiveDirective: "worker-src",
+    blockedURI: "filesystem:https://app.example.test/temporary/worker.js?token=leak",
+    sourceFile: "https://app.example.test/main.js?v=1",
+    lineNumber: 12,
+  });
+  assert.equal(fsSummary.blockedTarget, "filesystem:https://app.example.test");
+});
+
+test("WorkerTransferPool bounds #fences via LRU eviction, handles numeric fenceKey 0, and supports concurrent destroy()", async () => {
+  assert.throws(() => new WorkerTransferPool({ maxFences: 0 }), RangeError);
+
+  const pool = new WorkerTransferPool({ size: 2, maxFences: 2 });
+  try {
+    const payload = new Uint8Array(512).fill(4);
+    const r0 = await pool.processBuffer(payload, { latestOnly: true, fenceKey: 0 });
+    assert.equal(r0.jobToken, 1);
+
+    await pool.processBuffer(payload, { latestOnly: true, fenceKey: "k1" });
+    // Touch fenceKey 0 again so k1 becomes LRU and gets evicted when k2 arrives.
+    const r0Second = await pool.processBuffer(payload, { latestOnly: true, fenceKey: 0 });
+    assert.equal(r0Second.jobToken, 2);
+
+    await pool.processBuffer(payload, { latestOnly: true, fenceKey: "k2" });
+    // k1 was evicted, so a new dispatch on k1 starts fresh at jobToken 1.
+    const rk1Reset = await pool.processBuffer(payload, { latestOnly: true, fenceKey: "k1" });
+    assert.equal(rk1Reset.jobToken, 1);
+
+    const st = pool.stats();
+    assert.equal(st.maxFences, 2);
+    assert.equal(st.activeFences, 2);
+    assert.equal(st.fencesEvicted, 2);
+
+    const prom = pool.toPrometheusMetrics();
+    assert.match(prom, /worker_pool_fences_evicted_total 2/);
+    assert.match(prom, /worker_pool_fences_active 2/);
+  } finally {
+    await Promise.all([pool.destroy(), pool.destroy()]);
+    assert.equal(pool.stats().activeFences, 0);
+    assert.equal(pool.stats().closed, true);
+  }
+});

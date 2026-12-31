@@ -3,9 +3,9 @@
 Zero-dependency ES module utilities (`MIT` license) for guarding browser Web Workers and Node.js `worker_threads` against:
 
 1. **Detached `ArrayBuffer` crashes** (`cloneForWorker`, `isDetached`, `DetachedBufferError`, `BufferTooLargeError`) when passing binary payloads—including `ArrayBuffer`, `DataView`/`Buffer` sub-views, and `SharedArrayBuffer` views—via `postMessage(..., [buffer])` transfer lists, with optional `maxByteLength` bounds.
-2. **Out-of-order async worker / canvas completion races** (`RenderTokenFence`, `StaleJobError`, and `WorkerTransferPool` `latestOnly` mode with independent `fenceKey` scopes).
-3. **Worker stalls, unbounded queues, idle crashes, and silent pool shrinkage** (`WorkerTransferPool` with `maxQueue` backpressure / `QueueFullError`, `maxBufferBytes` guard, per-job `timeoutMs` / `WorkerTimeoutError`, `AbortSignal` cancellation for queued & in-flight jobs, automatic idle and active worker crash/timeout respawn with tracked termination cleanup, and `stats()` / `toPrometheusMetrics()` incl. `worker_pool_queue_rejected_total` and `worker_pool_duration_ms_{sum,count}`).
-4. **Strict CSP Level 3 worker breakages** (`buildStrictCspHeader` with `script-src-attr 'none'` and `wss:` origin validation, `auditCspPolicy` enforcing first-directive-wins semantics across `script-src`, `script-src-elem`, `script-src-attr`, `worker-src`, `child-src`, `connect-src`, `object-src`, `base-uri`, and `frame-ancestors`, `summarizeCspViolation` redacting `data:`/`blob:` payloads and query strings, and `CspViolationTracker` with `toPrometheusMetrics()`).
+2. **Out-of-order async worker / canvas completion races** (`RenderTokenFence`, `StaleJobError`, and `WorkerTransferPool` `latestOnly` mode with LRU-bounded `fenceKey` scopes via `maxFences`).
+3. **Worker stalls, unbounded queues, idle crashes, and silent pool shrinkage** (`WorkerTransferPool` with `maxQueue` backpressure / `QueueFullError`, `maxBufferBytes` guard, `maxFences` LRU fence eviction, per-job `timeoutMs` / `WorkerTimeoutError`, `AbortSignal` cancellation for queued & in-flight jobs, automatic idle and active worker crash/timeout respawn with tracked termination cleanup, concurrent-safe `destroy()`, and `stats()` / `toPrometheusMetrics()` incl. `worker_pool_queue_rejected_total`, `worker_pool_fences_active`, `worker_pool_fences_evicted_total`, and `worker_pool_duration_ms_{sum,count}`).
+4. **Strict CSP Level 3 worker breakages** (`buildStrictCspHeader` with `script-src-attr 'none'`, `wss:` origin validation, and wildcard rejection, `auditCspPolicy` enforcing first-directive-wins semantics across `script-src`, `script-src-elem`, `script-src-attr`, `worker-src`, `child-src`, `connect-src`, `object-src`, `base-uri`, and `frame-ancestors` plus `filesystem:` / `*.` / `scheme:*` wildcard / missing `script-src` checks, `summarizeCspViolation` redacting `data:`/`blob:`/`filesystem:` payloads and query strings, and `CspViolationTracker` with `toPrometheusMetrics()`).
 
 ## Requirements
 
@@ -15,14 +15,14 @@ Zero-dependency ES module utilities (`MIT` license) for guarding browser Web Wor
 ## Quick Start
 
 ```bash
-npm test   # Runs 12/12 node:test assertions covering transfer detachment, SharedArrayBuffer & Buffer sub-views, maxByteLength, pool concurrency, scoped fences, backpressure, idle/active crash respawns, and CSP Level 3 auditing
+npm test   # Runs 14/14 node:test assertions covering transfer detachment, SharedArrayBuffer & Buffer sub-views, maxByteLength, pool concurrency, LRU-bounded fences, backpressure, idle/active crash respawns, and CSP Level 3 auditing (incl. filesystem: & wildcard checks)
 npm run demo
 npm run bench
 ```
 
 ## Measured Local Results (`Node v24.4.1`, Apple M2 Pro)
 
-- **`npm test`:** `12/12` passing in `~523 ms`.
+- **`npm test`:** `14/14` passing in `~560 ms`.
 - **`npm run demo`:**
   - Naive `postMessage(..., [source.buffer])` leaves `source.byteLength === 0` (`detached: true`).
   - `WorkerTransferPool` keeps `source.byteLength === 65536` (`detached: false`) while transferring a disposable clone, drops stale out-of-order job `jobToken: 1` when `jobToken: 2` supersedes it, enforces `timeoutMs` with automatic worker respawn (`respawns: 1`), passes strict CSP Level 3 audit (`findings: 0`), and deduplicates CSP violations via `CspViolationTracker`.
