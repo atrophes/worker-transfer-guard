@@ -5,7 +5,7 @@ if (!parentPort) {
   throw new Error("hash_worker.js must be executed inside a worker_threads Worker");
 }
 
-parentPort.on("message", ({ id, bytes, delayMs = 0, simulateError = false }) => {
+parentPort.on("message", ({ id, bytes, delayMs = 0, simulateError = false, postIdleExitMs = 0 }) => {
   const hashAndRespond = () => {
     if (simulateError) {
       throw new Error("Simulated worker crash");
@@ -15,6 +15,9 @@ parentPort.on("message", ({ id, bytes, delayMs = 0, simulateError = false }) => 
     const byteLength = view.byteLength;
     // Transfer the processed copy back cleanly so caller inspects zero-copy return behavior.
     parentPort.postMessage({ id, sha256, byteLength, bytes: view }, [view.buffer]);
+    if (postIdleExitMs > 0) {
+      setTimeout(() => process.exit(1), postIdleExitMs);
+    }
   };
 
   if (delayMs > 0) {

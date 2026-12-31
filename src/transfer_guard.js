@@ -19,6 +19,15 @@ export class StaleJobError extends Error {
   }
 }
 
+export class BufferTooLargeError extends RangeError {
+  constructor(byteLength, maxByteLength) {
+    super(`Buffer byteLength (${byteLength}) exceeds maxByteLength (${maxByteLength})`);
+    this.name = "BufferTooLargeError";
+    this.byteLength = byteLength;
+    this.maxByteLength = maxByteLength;
+  }
+}
+
 const HAS_SHARED_ARRAY_BUFFER = typeof SharedArrayBuffer !== "undefined";
 
 function isSharedArrayBuffer(buf) {
@@ -49,9 +58,19 @@ export function isDetached(input) {
  * (`[copy.buffer]`) into a Web Worker or Node worker_thread without detaching the
  * caller's source buffer (and safely converts SharedArrayBuffer views into transferable copies).
  */
-export function cloneForWorker(input) {
+export function cloneForWorker(input, { maxByteLength = null } = {}) {
+  if (maxByteLength !== null && (!Number.isInteger(maxByteLength) || maxByteLength < 0)) {
+    throw new RangeError("maxByteLength must be a non-negative integer");
+  }
+  const checkBound = (byteLength) => {
+    if (maxByteLength !== null && byteLength > maxByteLength) {
+      throw new BufferTooLargeError(byteLength, maxByteLength);
+    }
+  };
+
   if (ArrayBuffer.isView(input)) {
     if (isDetached(input)) throw new DetachedBufferError();
+    checkBound(input.byteLength);
     if (input instanceof Uint8Array && !isSharedArrayBuffer(input.buffer)) {
       return new Uint8Array(input);
     }
@@ -64,9 +83,11 @@ export function cloneForWorker(input) {
   }
   if (input instanceof ArrayBuffer) {
     if (isDetached(input)) throw new DetachedBufferError();
+    checkBound(input.byteLength);
     return new Uint8Array(input.slice(0));
   }
   if (isSharedArrayBuffer(input)) {
+    checkBound(input.byteLength);
     const out = new Uint8Array(input.byteLength);
     out.set(new Uint8Array(input));
     return out;
@@ -111,7 +132,7 @@ function sanitizeOriginList(origins = []) {
       continue;
     }
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "wss:") {
       throw new Error(`Unsupported CSP origin protocol: ${parsed.protocol}`);
     }
     valid.push(parsed.origin);
@@ -136,6 +157,7 @@ export function buildStrictCspHeader({
   const directives = [
     "default-src 'self'",
     "script-src 'self'",
+    "script-src-attr 'none'",
     `style-src ${styleSrc}`,
     "img-src 'self' blob: data:",
     `worker-src ${workerSrc}`,
@@ -151,32 +173,64 @@ export function buildStrictCspHeader({
 }
 
 /**
- * Parses a Content-Security-Policy string and reports worker/XSS hazards.
+ * Parses a Content-Security-Policy string (CSP Level 3 first-directive-wins)
+ * and reports worker/XSS hazards across script-src, script-src-elem, script-src-attr,
+ * worker-src, child-src, connect-src, object-src, base-uri, and frame-ancestors.
  */
 export function auditCspPolicy(headerValue) {
   const directives = new Map();
+  const duplicates = new Set();
   for (const chunk of String(headerValue || "").split(";")) {
     const tokens = chunk.trim().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) continue;
     const name = tokens[0].toLowerCase();
-    directives.set(name, tokens.slice(1));
+    if (directives.has(name)) {
+      duplicates.add(name);
+      continue;
+    }
+    directives.set(name, tokens.slice(1).map((t) => t.toLowerCase()));
   }
 
   const findings = [];
-  const scriptTokens = directives.get("script-src") || directives.get("default-src") || [];
-  const workerTokens = directives.get("worker-src") || directives.get("child-src") || scriptTokens;
+  for (const dup of duplicates) {
+    findings.push({
+      severity: "low",
+      rule: "no-duplicate-directive",
+      detail: `Duplicate CSP directive '${dup}' ignored per CSP3 first-directive-wins semantics.`,
+    });
+  }
 
-  if (scriptTokens.includes("'unsafe-eval'") || workerTokens.includes("'unsafe-eval'")) {
+  const defaultTokens = directives.get("default-src") || [];
+  const scriptTokens = directives.get("script-src") || defaultTokens;
+  const scriptElemTokens = directives.get("script-src-elem") || scriptTokens;
+  const scriptAttrTokens = directives.get("script-src-attr") || scriptTokens;
+  const childTokens = directives.get("child-src") || defaultTokens;
+  const workerTokens = directives.get("worker-src") || (directives.has("child-src") ? childTokens : scriptTokens);
+  const connectTokens = directives.get("connect-src") || defaultTokens;
+
+  const scriptSurfaces = [scriptTokens, scriptElemTokens, scriptAttrTokens];
+  const execSurfaces = [...scriptSurfaces, workerTokens];
+
+  if (execSurfaces.some((tokens) => tokens.includes("'unsafe-eval'"))) {
     findings.push({ severity: "high", rule: "no-unsafe-eval", detail: "Avoid 'unsafe-eval'; disable eval-backed worker fallbacks instead." });
   }
-  if (scriptTokens.includes("'unsafe-inline'")) {
-    findings.push({ severity: "high", rule: "no-unsafe-inline-script", detail: "Remove 'unsafe-inline' from script-src." });
+  if (execSurfaces.some((tokens) => tokens.includes("'unsafe-inline'"))) {
+    findings.push({ severity: "high", rule: "no-unsafe-inline-script", detail: "Remove 'unsafe-inline' from script-src, script-src-elem, script-src-attr, and worker-src." });
   }
-  if (scriptTokens.includes("data:") || workerTokens.includes("data:")) {
-    findings.push({ severity: "high", rule: "no-data-script-or-worker", detail: "Disallow 'data:' in script-src and worker-src to prevent opaque-origin script execution." });
+  if (scriptSurfaces.some((tokens) => tokens.includes("'unsafe-hashes'"))) {
+    findings.push({ severity: "medium", rule: "no-unsafe-hashes", detail: "Avoid 'unsafe-hashes' in script directives; move inline event handlers to external modules." });
   }
-  if (scriptTokens.includes("*") || workerTokens.includes("*")) {
+  if (execSurfaces.some((tokens) => tokens.includes("data:"))) {
+    findings.push({ severity: "high", rule: "no-data-script-or-worker", detail: "Disallow 'data:' in script and worker directives to prevent opaque-origin script execution." });
+  }
+  if (scriptTokens.includes("blob:") || scriptElemTokens.includes("blob:")) {
+    findings.push({ severity: "medium", rule: "no-blob-script", detail: "Keep 'blob:' scoped to worker-src only; disallow 'blob:' in script-src and script-src-elem." });
+  }
+  if (execSurfaces.some((tokens) => tokens.includes("*"))) {
     findings.push({ severity: "high", rule: "no-wildcard-source", detail: "Wildcard '*' allows arbitrary external scripts or workers." });
+  }
+  if ([...execSurfaces, connectTokens].some((tokens) => tokens.some((t) => t === "http:" || t === "ws:" || t.startsWith("http://") || t.startsWith("ws://")))) {
+    findings.push({ severity: "medium", rule: "no-insecure-scheme", detail: "Use HTTPS/WSS origins instead of cleartext http:/ws: in script, worker, or connect directives." });
   }
   if (!directives.has("worker-src")) {
     findings.push({ severity: "medium", rule: "explicit-worker-src", detail: "Set explicit worker-src rather than relying on script-src/child-src fallback." });
@@ -201,18 +255,32 @@ export function auditCspPolicy(headerValue) {
 
 /**
  * Normalizes a browser SecurityPolicyViolationEvent into privacy-safe telemetry
- * (strips query strings/fragments and preserves only origin + path).
+ * (strips query strings/fragments, data: payloads, and caps lengths).
  */
 export function summarizeCspViolation(event) {
   const stripUrl = (raw) => {
     if (!raw || raw === "eval" || raw === "inline" || raw === "blob" || raw === "data") {
       return raw || "unknown";
     }
+    const text = String(raw).trim();
+    const lower = text.toLowerCase();
+    if (lower.startsWith("data:")) {
+      return "data:";
+    }
+    if (lower.startsWith("blob:")) {
+      const inner = text.slice(5);
+      try {
+        const u = new URL(inner);
+        return `blob:${u.origin}`.slice(0, 256);
+      } catch {
+        return "blob:";
+      }
+    }
     try {
-      const u = new URL(raw);
-      return `${u.origin}${u.pathname}`;
+      const u = new URL(text);
+      return `${u.origin}${u.pathname}`.slice(0, 256);
     } catch {
-      return String(raw).split("?")[0].split("#")[0];
+      return text.split("?")[0].split("#")[0].slice(0, 256);
     }
   };
 
@@ -259,11 +327,27 @@ export class CspViolationTracker {
     return entry;
   }
 
+  clear() {
+    this.#entries.clear();
+    this.#totalEvents = 0;
+  }
+
   snapshot() {
     return {
       totalEvents: this.#totalEvents,
       uniqueEntries: this.#entries.size,
       entries: Array.from(this.#entries.values()),
     };
+  }
+
+  toPrometheusMetrics() {
+    return [
+      "# HELP csp_violations_total Total CSP violation events observed",
+      "# TYPE csp_violations_total counter",
+      `csp_violations_total ${this.#totalEvents}`,
+      "# HELP csp_violations_unique Unique deduplicated CSP violation signatures currently tracked",
+      "# TYPE csp_violations_unique gauge",
+      `csp_violations_unique ${this.#entries.size}`,
+    ].join("\n");
   }
 }

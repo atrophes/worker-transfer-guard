@@ -4,6 +4,7 @@ import test from "node:test";
 import { Worker } from "node:worker_threads";
 import {
   auditCspPolicy,
+  BufferTooLargeError,
   buildStrictCspHeader,
   cloneForWorker,
   CspViolationTracker,
@@ -253,6 +254,122 @@ test("unexpected worker error respawns a healthy replacement without shrinking p
     assert.equal(st.errors, 1);
     assert.equal(st.respawns, 1);
     assert.equal(st.idleWorkers, 2);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("cloneForWorker enforces maxByteLength and safely slices Node Buffer pool sub-views", () => {
+  const large = Buffer.alloc(1024, 0x33);
+  const sub = large.subarray(100, 164);
+  const cloned = cloneForWorker(sub, { maxByteLength: 64 });
+  assert.equal(cloned.byteLength, 64);
+  assert.equal(cloned[0], 0x33);
+  assert.equal(cloned.buffer.byteLength, 64);
+  assert.equal(isDetached(large), false);
+
+  assert.throws(
+    () => cloneForWorker(large, { maxByteLength: 512 }),
+    BufferTooLargeError,
+  );
+  assert.throws(
+    () => cloneForWorker(large, { maxByteLength: -1 }),
+    RangeError,
+  );
+});
+
+test("auditCspPolicy enforces CSP Level 3 directives, first-directive-wins, and CspViolationTracker redacts data/blob URIs", () => {
+  const mixedBypass = auditCspPolicy(
+    "default-src 'self'; script-src 'self'; script-src 'none'; script-src-elem 'self' blob: 'UNSAFE-EVAL'; script-src-attr 'unsafe-inline' 'unsafe-hashes'; connect-src 'self' http://api.example.test ws://socket.example.test; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  );
+  assert.equal(mixedBypass.ok, false);
+  const rules = new Set(mixedBypass.findings.map((f) => f.rule));
+  assert.equal(rules.has("no-duplicate-directive"), true);
+  assert.equal(rules.has("no-unsafe-eval"), true);
+  assert.equal(rules.has("no-unsafe-inline-script"), true);
+  assert.equal(rules.has("no-unsafe-hashes"), true);
+  assert.equal(rules.has("no-blob-script"), true);
+  assert.equal(rules.has("no-insecure-scheme"), true);
+
+  // Confirm first-directive-wins did not overwrite script-src 'self' with later script-src 'none'
+  assert.deepEqual(mixedBypass.directives["script-src"], ["'self'"]);
+
+  const strictWithWss = buildStrictCspHeader({
+    allowBlobWorker: true,
+    connectOrigins: ["wss://stream.example.test/ws?token=abc"],
+  });
+  assert.match(strictWithWss, /script-src-attr 'none'/);
+  assert.match(strictWithWss, /connect-src 'self' wss:\/\/stream\.example\.test/);
+  assert.equal(auditCspPolicy(strictWithWss).ok, true);
+
+  const tracker = new CspViolationTracker({ maxEntries: 5 });
+  const dataHit = tracker.record({
+    effectiveDirective: "script-src-elem",
+    blockedURI: "data:text/javascript;base64,YWxlcnQoMSk=",
+    sourceFile: "blob:https://app.example.test/4b8d1f2a-secret-path",
+    lineNumber: 9,
+  });
+  assert.equal(dataHit.blockedTarget, "data:");
+  assert.equal(dataHit.sourceFile, "blob:https://app.example.test");
+
+  const prom = tracker.toPrometheusMetrics();
+  assert.match(prom, /csp_violations_total 1/);
+  assert.match(prom, /csp_violations_unique 1/);
+  tracker.clear();
+  assert.equal(tracker.snapshot().totalEvents, 0);
+});
+
+test("idle worker unexpected exit respawns automatically and pool enforces maxBufferBytes and telemetry", async () => {
+  const pool = new WorkerTransferPool({ size: 1, maxQueue: 1, maxBufferBytes: 2048 });
+  try {
+    const okBuf = new Uint8Array(512).fill(9);
+    await pool.processBuffer(okBuf, { postIdleExitMs: 15 });
+
+    // Wait briefly so the idle worker crashes and is respawned while sitting in #idle.
+    await new Promise((r) => setTimeout(r, 60));
+
+    const recovered = await pool.processBuffer(okBuf);
+    assert.equal(recovered.byteLength, 512);
+
+    await assert.rejects(
+      () => pool.processBuffer(new Uint8Array(4096)),
+      BufferTooLargeError,
+    );
+
+    const slow = pool.processBuffer(okBuf, { delayMs: 40 });
+    const queued = pool.processBuffer(okBuf);
+    await assert.rejects(() => pool.processBuffer(okBuf), QueueFullError);
+    await Promise.all([slow, queued]);
+
+    const st = pool.stats();
+    assert.equal(st.errors >= 1, true);
+    assert.equal(st.respawns >= 1, true);
+    assert.equal(st.queueRejected, 1);
+    assert.equal(st.idleWorkers, 1);
+    assert.equal(st.completed, 4);
+    assert.equal(st.avgDurationMs >= 0, true);
+
+    const prom = pool.toPrometheusMetrics();
+    assert.match(prom, /worker_pool_queue_rejected_total 1/);
+    assert.match(prom, /worker_pool_duration_ms_count 4/);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("latestOnly supports independent fenceKey scopes without cross-channel cancellation", async () => {
+  const pool = new WorkerTransferPool({ size: 2 });
+  try {
+    const payload = new Uint8Array(1024).fill(2);
+    const previewSlow = pool.processBuffer(payload, { delayMs: 45, latestOnly: true, fenceKey: "preview" });
+    const previewFast = pool.processBuffer(payload, { delayMs: 5, latestOnly: true, fenceKey: "preview" });
+    const exportJob = pool.processBuffer(payload, { delayMs: 30, latestOnly: true, fenceKey: "export" });
+
+    const [pSlow, pFast, eRes] = await Promise.all([previewSlow, previewFast, exportJob]);
+    assert.equal(pSlow.stale, true);
+    assert.equal(pFast.stale, false);
+    assert.equal(eRes.stale, false);
+    assert.equal(eRes.jobToken, 1);
   } finally {
     await pool.destroy();
   }

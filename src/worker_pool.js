@@ -1,7 +1,9 @@
+import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import { cloneForWorker, RenderTokenFence } from "./transfer_guard.js";
 
-const WORKER_URL = new URL("./hash_worker.js", import.meta.url);
+const DEFAULT_WORKER_URL = new URL("./hash_worker.js", import.meta.url);
+const DEFAULT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 export class WorkerTimeoutError extends Error {
   constructor(timeoutMs) {
@@ -30,58 +32,131 @@ function makeAbortError(signal) {
 
 /**
  * Bounded Node.js worker_threads pool using safe clone-before-transfer semantics,
- * monotonic generation-token staleness rejection, backpressure, per-job timeouts/aborts,
- * and automatic worker crash/timeout replacement.
+ * scoped monotonic generation-token staleness rejection, backpressure, bounded buffer size,
+ * per-job timeouts/aborts, idle & active crash recovery, and clean worker termination tracking.
  */
 export class WorkerTransferPool {
   #size;
   #maxQueue;
+  #maxBufferBytes;
+  #workerUrl;
   #workers = new Set();
+  #terminating = new Set();
   #idle = [];
+  #idleListeners = new WeakMap();
   #queue = [];
   #inFlight = new Set();
   #nextId = 1;
   #closed = false;
-  #fence = new RenderTokenFence();
+  #fences = new Map();
   #stats = {
     dispatched: 0,
     completed: 0,
     staleDropped: 0,
+    queueRejected: 0,
     timedOut: 0,
     aborted: 0,
     errors: 0,
     respawns: 0,
     bytesTransferred: 0,
+    totalDurationMs: 0,
   };
 
-  constructor({ size = 4, maxQueue = 256 } = {}) {
+  constructor({
+    size = 4,
+    maxQueue = 256,
+    maxBufferBytes = DEFAULT_MAX_BUFFER_BYTES,
+    workerUrl = DEFAULT_WORKER_URL,
+  } = {}) {
     if (!Number.isInteger(size) || size < 1 || size > 32) {
       throw new RangeError("WorkerTransferPool size must be an integer between 1 and 32");
     }
     if (!Number.isInteger(maxQueue) || maxQueue < 1 || maxQueue > 10000) {
       throw new RangeError("WorkerTransferPool maxQueue must be an integer between 1 and 10000");
     }
+    if (!Number.isInteger(maxBufferBytes) || maxBufferBytes < 1) {
+      throw new RangeError("WorkerTransferPool maxBufferBytes must be a positive integer");
+    }
     this.#size = size;
     this.#maxQueue = maxQueue;
+    this.#maxBufferBytes = maxBufferBytes;
+    this.#workerUrl = workerUrl;
     for (let i = 0; i < this.#size; i += 1) {
-      this.#idle.push(this.#spawnWorker());
+      this.#pushIdle(this.#spawnWorker());
     }
   }
 
+  #getFence(key = "default") {
+    const normalized = String(key || "default");
+    let fence = this.#fences.get(normalized);
+    if (!fence) {
+      fence = new RenderTokenFence();
+      this.#fences.set(normalized, fence);
+    }
+    return fence;
+  }
+
   #spawnWorker() {
-    const worker = new Worker(WORKER_URL);
+    const worker = new Worker(this.#workerUrl);
     this.#workers.add(worker);
     return worker;
+  }
+
+  #terminateWorker(worker) {
+    this.#workers.delete(worker);
+    const term = worker.terminate().catch(() => {});
+    this.#terminating.add(term);
+    term.finally(() => this.#terminating.delete(term));
+  }
+
+  #detachIdleListeners(worker) {
+    const handlers = this.#idleListeners.get(worker);
+    if (!handlers) return;
+    worker.off("error", handlers.onIdleError);
+    worker.off("exit", handlers.onIdleExit);
+    this.#idleListeners.delete(worker);
+  }
+
+  #pushIdle(worker) {
+    if (this.#closed) return;
+    const handleIdleDeath = () => {
+      this.#detachIdleListeners(worker);
+      const idx = this.#idle.indexOf(worker);
+      if (idx === -1) return;
+      this.#idle.splice(idx, 1);
+      this.#workers.delete(worker);
+      if (this.#closed) return;
+      this.#stats.errors += 1;
+      this.#stats.respawns += 1;
+      this.#pushIdle(this.#spawnWorker());
+      this.#drain();
+    };
+    const handlers = {
+      onIdleError: () => handleIdleDeath(),
+      onIdleExit: () => handleIdleDeath(),
+    };
+    this.#idleListeners.set(worker, handlers);
+    worker.on("error", handlers.onIdleError);
+    worker.on("exit", handlers.onIdleExit);
+    this.#idle.push(worker);
   }
 
   /**
    * Dispatches a buffer to an available worker via transferList without detaching
    * the caller's original ArrayBuffer. Optionally returns `{ stale: true }` if a
-   * newer `latestOnly` dispatch supersedes this call before completion.
+   * newer `latestOnly` dispatch on the same `fenceKey` supersedes this call before completion.
    */
   processBuffer(
     sourceBytes,
-    { delayMs = 0, latestOnly = false, timeoutMs = 0, signal = null, simulateError = false } = {},
+    {
+      delayMs = 0,
+      latestOnly = false,
+      fenceKey = "default",
+      timeoutMs = 0,
+      signal = null,
+      simulateError = false,
+      postIdleExitMs = 0,
+    } = {},
   ) {
     if (this.#closed) {
       return Promise.reject(new Error("WorkerTransferPool is closed"));
@@ -94,21 +169,31 @@ export class WorkerTransferPool {
       return Promise.reject(new RangeError("timeoutMs must be a non-negative number"));
     }
 
-    const safeCopy = cloneForWorker(sourceBytes);
+    let safeCopy;
+    try {
+      safeCopy = cloneForWorker(sourceBytes, { maxByteLength: this.#maxBufferBytes });
+    } catch (err) {
+      return Promise.reject(err);
+    }
     if (this.#queue.length >= this.#maxQueue) {
+      this.#stats.queueRejected += 1;
       return Promise.reject(new QueueFullError(this.#maxQueue));
     }
-    const jobToken = latestOnly ? this.#fence.next() : null;
+    const fence = latestOnly ? this.#getFence(fenceKey) : null;
+    const jobToken = fence ? fence.next() : null;
 
     return new Promise((resolve, reject) => {
       const job = {
         id: this.#nextId++,
         safeCopy,
         delayMs,
+        fence,
         jobToken,
         timeoutMs,
         signal,
         simulateError,
+        postIdleExitMs,
+        startedAtMs: 0,
         settled: false,
         onQueuedAbort: null,
         forceReject: null,
@@ -150,6 +235,8 @@ export class WorkerTransferPool {
       }
 
       const worker = this.#idle.pop();
+      this.#detachIdleListeners(worker);
+      job.startedAtMs = performance.now();
       this.#stats.dispatched += 1;
       this.#stats.bytesTransferred += job.safeCopy.byteLength;
 
@@ -177,14 +264,13 @@ export class WorkerTransferPool {
         cleanup();
 
         if (replaceWorker) {
-          this.#workers.delete(worker);
-          worker.terminate().catch(() => {});
+          this.#terminateWorker(worker);
           if (!this.#closed) {
-            this.#idle.push(this.#spawnWorker());
+            this.#pushIdle(this.#spawnWorker());
             this.#stats.respawns += 1;
           }
         } else if (!this.#closed) {
-          this.#idle.push(worker);
+          this.#pushIdle(worker);
         }
 
         if (!this.#closed) {
@@ -204,12 +290,13 @@ export class WorkerTransferPool {
       const onMessage = (msg) => {
         if (msg.id !== job.id) return;
         this.#stats.completed += 1;
-        if (job.jobToken !== null && !this.#fence.isCurrent(job.jobToken)) {
+        this.#stats.totalDurationMs += Math.max(0, performance.now() - job.startedAtMs);
+        if (job.fence && !job.fence.isCurrent(job.jobToken)) {
           this.#stats.staleDropped += 1;
           settle(null, {
             stale: true,
             jobToken: job.jobToken,
-            latestToken: this.#fence.current,
+            latestToken: job.fence.current,
             sha256: msg.sha256,
             byteLength: msg.byteLength,
           });
@@ -259,6 +346,7 @@ export class WorkerTransferPool {
           bytes: job.safeCopy,
           delayMs: job.delayMs,
           simulateError: job.simulateError,
+          postIdleExitMs: job.postIdleExitMs,
         },
         [job.safeCopy.buffer],
       );
@@ -266,14 +354,21 @@ export class WorkerTransferPool {
   }
 
   stats() {
+    const avgDurationMs =
+      this.#stats.completed > 0
+        ? Number((this.#stats.totalDurationMs / this.#stats.completed).toFixed(3))
+        : 0;
     return {
       poolSize: this.#size,
       maxQueue: this.#maxQueue,
+      maxBufferBytes: this.#maxBufferBytes,
       activeWorkers: this.#inFlight.size,
       idleWorkers: this.#idle.length,
       queued: this.#queue.length,
       closed: this.#closed,
       ...this.#stats,
+      totalDurationMs: Number(this.#stats.totalDurationMs.toFixed(3)),
+      avgDurationMs,
     };
   }
 
@@ -289,6 +384,9 @@ export class WorkerTransferPool {
       "# HELP worker_pool_stale_dropped_total Stale latestOnly completions dropped",
       "# TYPE worker_pool_stale_dropped_total counter",
       `worker_pool_stale_dropped_total ${s.staleDropped}`,
+      "# HELP worker_pool_queue_rejected_total Jobs rejected by maxQueue backpressure",
+      "# TYPE worker_pool_queue_rejected_total counter",
+      `worker_pool_queue_rejected_total ${s.queueRejected}`,
       "# HELP worker_pool_timed_out_total Timed-out worker jobs",
       "# TYPE worker_pool_timed_out_total counter",
       `worker_pool_timed_out_total ${s.timedOut}`,
@@ -304,6 +402,12 @@ export class WorkerTransferPool {
       "# HELP worker_pool_bytes_transferred_total Total bytes transferred to workers",
       "# TYPE worker_pool_bytes_transferred_total counter",
       `worker_pool_bytes_transferred_total ${s.bytesTransferred}`,
+      "# HELP worker_pool_duration_ms_sum Total completed worker job duration in milliseconds",
+      "# TYPE worker_pool_duration_ms_sum counter",
+      `worker_pool_duration_ms_sum ${s.totalDurationMs}`,
+      "# HELP worker_pool_duration_ms_count Count of completed worker jobs timed",
+      "# TYPE worker_pool_duration_ms_count counter",
+      `worker_pool_duration_ms_count ${s.completed}`,
       "# HELP worker_pool_active_workers Active busy workers",
       "# TYPE worker_pool_active_workers gauge",
       `worker_pool_active_workers ${s.activeWorkers}`,
@@ -332,7 +436,13 @@ export class WorkerTransferPool {
         active.forceReject(new Error("WorkerTransferPool destroyed while job was in flight"));
       }
     }
-    await Promise.all(Array.from(this.#workers, (w) => w.terminate()));
+    for (const w of this.#workers) {
+      this.#detachIdleListeners(w);
+    }
+    await Promise.all([
+      ...Array.from(this.#workers, (w) => w.terminate().catch(() => {})),
+      ...Array.from(this.#terminating),
+    ]);
     this.#workers.clear();
     this.#idle = [];
   }
