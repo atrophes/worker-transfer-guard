@@ -7,6 +7,8 @@ Zero-dependency ES module utilities (`MIT` license) for guarding browser Web Wor
 3. **Worker stalls, unbounded queues, idle crashes, and silent pool shrinkage** (`WorkerTransferPool` with `maxQueue` backpressure / `QueueFullError`, `maxBufferBytes` guard, `maxFences` LRU fence eviction, per-job `timeoutMs` / `WorkerTimeoutError`, `AbortSignal` cancellation for queued & in-flight jobs, automatic idle and active worker crash/timeout respawn with tracked termination cleanup, concurrent-safe `destroy()`, and `stats()` / `toPrometheusMetrics()` incl. `worker_pool_queue_rejected_total`, `worker_pool_fences_active`, `worker_pool_fences_evicted_total`, and `worker_pool_duration_ms_{sum,count}`).
 4. **Strict CSP Level 3 worker breakages** (`buildStrictCspHeader` with `script-src-attr 'none'`, `wss:` origin validation, and wildcard rejection, `auditCspPolicy` enforcing first-directive-wins semantics across `script-src`, `script-src-elem`, `script-src-attr`, `worker-src`, `child-src`, `connect-src`, `object-src`, `base-uri`, and `frame-ancestors` plus `filesystem:` / `*.` / `scheme:*` wildcard / missing `script-src` checks, `summarizeCspViolation` redacting `data:`/`blob:`/`filesystem:` payloads and query strings, and `CspViolationTracker` with `toPrometheusMetrics()`).
 
+All library-generated failures expose stable `.code` values for API consumers that need machine-readable handling across runtimes. Transfer errors are exported through `TRANSFER_GUARD_ERROR_CODES`; pool errors are exported through `WORKER_POOL_ERROR_CODES`.
+
 ## Requirements
 
 - Node.js `22.0.0+` (uses native ES2024 `ArrayBuffer.prototype.detached` and `node:test`, zero npm dependencies).

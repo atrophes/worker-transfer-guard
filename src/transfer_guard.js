@@ -7,6 +7,7 @@ export class DetachedBufferError extends TypeError {
   constructor(message = "Cannot dispatch a detached ArrayBuffer to worker") {
     super(message);
     this.name = "DetachedBufferError";
+    this.code = TRANSFER_GUARD_ERROR_CODES.DETACHED_BUFFER;
   }
 }
 
@@ -14,6 +15,7 @@ export class StaleJobError extends Error {
   constructor(jobToken, latestToken) {
     super(`Stale worker completion ignored (token=${jobToken}, latest=${latestToken})`);
     this.name = "StaleJobError";
+    this.code = TRANSFER_GUARD_ERROR_CODES.STALE_JOB;
     this.jobToken = jobToken;
     this.latestToken = latestToken;
   }
@@ -23,10 +25,18 @@ export class BufferTooLargeError extends RangeError {
   constructor(byteLength, maxByteLength) {
     super(`Buffer byteLength (${byteLength}) exceeds maxByteLength (${maxByteLength})`);
     this.name = "BufferTooLargeError";
+    this.code = TRANSFER_GUARD_ERROR_CODES.BUFFER_TOO_LARGE;
     this.byteLength = byteLength;
     this.maxByteLength = maxByteLength;
   }
 }
+
+/** Stable machine-readable codes for transfer guard failures. */
+export const TRANSFER_GUARD_ERROR_CODES = Object.freeze({
+  DETACHED_BUFFER: "ERR_BUFFER_DETACHED",
+  STALE_JOB: "ERR_STALE_JOB",
+  BUFFER_TOO_LARGE: "ERR_BUFFER_TOO_LARGE",
+});
 
 const HAS_SHARED_ARRAY_BUFFER = typeof SharedArrayBuffer !== "undefined";
 

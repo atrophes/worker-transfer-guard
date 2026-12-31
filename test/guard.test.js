@@ -12,9 +12,11 @@ import {
   isDetached,
   RenderTokenFence,
   summarizeCspViolation,
+  TRANSFER_GUARD_ERROR_CODES,
 } from "../src/transfer_guard.js";
 import {
   QueueFullError,
+  WORKER_POOL_ERROR_CODES,
   WorkerTimeoutError,
   WorkerTransferPool,
 } from "../src/worker_pool.js";
@@ -31,7 +33,10 @@ test("naive transferList detaches source buffer whereas cloneForWorker preserves
   assert.equal(naive.byteLength, 0);
   assert.equal(isDetached(naive), true);
   assert.equal(msg.byteLength, 4096);
-  assert.throws(() => cloneForWorker(naive), DetachedBufferError);
+  assert.throws(
+    () => cloneForWorker(naive),
+    (err) => err instanceof DetachedBufferError && err.code === TRANSFER_GUARD_ERROR_CODES.DETACHED_BUFFER,
+  );
 
   const backing = new Uint8Array([10, 20, 30, 40, 50, 60]);
   const subView = new DataView(backing.buffer, 2, 3);
@@ -184,6 +189,46 @@ test("WorkerTransferPool enforces bounded maxQueue backpressure", async () => {
   } finally {
     await pool.destroy();
   }
+});
+
+test("library failures expose stable machine-readable error codes", async () => {
+  const pool = new WorkerTransferPool({ size: 1, maxQueue: 1, maxBufferBytes: 64 });
+  try {
+    await assert.rejects(
+      () => pool.processBuffer(new Uint8Array(65)),
+      (err) => err instanceof BufferTooLargeError && err.code === TRANSFER_GUARD_ERROR_CODES.BUFFER_TOO_LARGE,
+    );
+
+    const payload = new Uint8Array(16);
+    const slow = pool.processBuffer(payload, { delayMs: 60 });
+    const queued = pool.processBuffer(payload);
+    await assert.rejects(
+      () => pool.processBuffer(payload),
+      (err) => err instanceof QueueFullError && err.code === WORKER_POOL_ERROR_CODES.QUEUE_FULL,
+    );
+    await Promise.all([slow, queued]);
+
+    await assert.rejects(
+      () => pool.processBuffer(payload, { delayMs: 80, timeoutMs: 10 }),
+      (err) => err instanceof WorkerTimeoutError && err.code === WORKER_POOL_ERROR_CODES.TIMEOUT,
+    );
+
+    const abortController = new AbortController();
+    abortController.abort();
+    await assert.rejects(
+      () => pool.processBuffer(payload, { signal: abortController.signal }),
+      (err) => err.name === "AbortError" && err.code === WORKER_POOL_ERROR_CODES.ABORTED,
+    );
+  } finally {
+    await pool.destroy();
+  }
+
+  const closedPool = new WorkerTransferPool({ size: 1 });
+  await closedPool.destroy();
+  await assert.rejects(
+    () => closedPool.processBuffer(new Uint8Array(1)),
+    (err) => err.code === WORKER_POOL_ERROR_CODES.POOL_CLOSED,
+  );
 });
 
 test("AbortSignal cancels queued and in-flight jobs while keeping pool concurrency intact", async () => {

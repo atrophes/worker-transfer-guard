@@ -9,6 +9,7 @@ export class WorkerTimeoutError extends Error {
   constructor(timeoutMs) {
     super(`Worker job timed out after ${timeoutMs} ms`);
     this.name = "WorkerTimeoutError";
+    this.code = WORKER_POOL_ERROR_CODES.TIMEOUT;
     this.timeoutMs = timeoutMs;
   }
 }
@@ -17,16 +18,41 @@ export class QueueFullError extends Error {
   constructor(maxQueue) {
     super(`WorkerTransferPool queue limit (${maxQueue}) exceeded`);
     this.name = "QueueFullError";
+    this.code = WORKER_POOL_ERROR_CODES.QUEUE_FULL;
     this.maxQueue = maxQueue;
   }
 }
 
+/** Stable machine-readable codes for worker pool failures. */
+export const WORKER_POOL_ERROR_CODES = Object.freeze({
+  ABORTED: "ERR_WORKER_ABORTED",
+  POOL_CLOSED: "ERR_POOL_CLOSED",
+  POOL_DESTROYED: "ERR_POOL_DESTROYED",
+  QUEUE_FULL: "ERR_QUEUE_FULL",
+  TIMEOUT: "ERR_WORKER_TIMEOUT",
+  WORKER_EXITED: "ERR_WORKER_EXITED",
+});
+
 function makeAbortError(signal) {
   if (signal && signal.reason instanceof Error) {
-    return signal.reason;
+    if (signal.reason.name !== "AbortError") {
+      return signal.reason;
+    }
+    const err = new Error(signal.reason.message || "Worker job aborted", { cause: signal.reason });
+    err.name = "AbortError";
+    err.code = WORKER_POOL_ERROR_CODES.ABORTED;
+    return err;
   }
   const err = new Error("Worker job aborted");
   err.name = "AbortError";
+  err.code = WORKER_POOL_ERROR_CODES.ABORTED;
+  return err;
+}
+
+function makePoolError(message, code) {
+  const err = new Error(message);
+  err.name = "WorkerTransferPoolError";
+  err.code = code;
   return err;
 }
 
@@ -175,7 +201,7 @@ export class WorkerTransferPool {
     } = {},
   ) {
     if (this.#closed) {
-      return Promise.reject(new Error("WorkerTransferPool is closed"));
+      return Promise.reject(makePoolError("WorkerTransferPool is closed", WORKER_POOL_ERROR_CODES.POOL_CLOSED));
     }
     if (signal?.aborted) {
       this.#stats.aborted += 1;
@@ -334,7 +360,11 @@ export class WorkerTransferPool {
       const onExit = (code) => {
         if (job.settled) return;
         this.#stats.errors += 1;
-        settle(new Error(`Worker exited unexpectedly with code ${code}`), null, { replaceWorker: true });
+        const err = makePoolError(
+          `Worker exited unexpectedly with code ${code}`,
+          WORKER_POOL_ERROR_CODES.WORKER_EXITED,
+        );
+        settle(err, null, { replaceWorker: true });
       };
 
       if (job.timeoutMs > 0) {
@@ -460,12 +490,18 @@ export class WorkerTransferPool {
         }
         if (!pending.settled) {
           pending.settled = true;
-          pending.reject(new Error("WorkerTransferPool destroyed before job started"));
+          pending.reject(makePoolError(
+            "WorkerTransferPool destroyed before job started",
+            WORKER_POOL_ERROR_CODES.POOL_DESTROYED,
+          ));
         }
       }
       for (const active of Array.from(this.#inFlight)) {
         if (active.forceReject) {
-          active.forceReject(new Error("WorkerTransferPool destroyed while job was in flight"));
+          active.forceReject(makePoolError(
+            "WorkerTransferPool destroyed while job was in flight",
+            WORKER_POOL_ERROR_CODES.POOL_DESTROYED,
+          ));
         }
       }
       for (const w of this.#workers) {
