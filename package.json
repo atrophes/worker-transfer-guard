@@ -1,0 +1,16 @@
+{
+  "name": "worker-transfer-guard",
+  "version": "1.0.0",
+  "description": "Zero-dependency ES module utilities for preventing detached ArrayBuffer crashes, stale async worker races, and strict CSP worker violations.",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/transfer_guard.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/guard.test.js",
+    "bench": "node bench.js",
+    "demo": "node src/demo.js"
+  }
+}

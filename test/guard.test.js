@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { Worker } from "node:worker_threads";
+import {
+  auditCspPolicy,
+  buildStrictCspHeader,
+  cloneForWorker,
+  CspViolationTracker,
+  DetachedBufferError,
+  isDetached,
+  RenderTokenFence,
+  summarizeCspViolation,
+} from "../src/transfer_guard.js";
+import {
+  QueueFullError,
+  WorkerTimeoutError,
+  WorkerTransferPool,
+} from "../src/worker_pool.js";
+
+test("naive transferList detaches source buffer whereas cloneForWorker preserves ArrayBuffer, sub-views, and SharedArrayBuffer views", async () => {
+  const naive = new Uint8Array(4096).fill(7);
+  const w = new Worker(new URL("../src/hash_worker.js", import.meta.url));
+  const msg = await new Promise((resolve) => {
+    w.once("message", resolve);
+    w.postMessage({ id: 1, bytes: naive }, [naive.buffer]);
+  });
+  await w.terminate();
+
+  assert.equal(naive.byteLength, 0);
+  assert.equal(isDetached(naive), true);
+  assert.equal(msg.byteLength, 4096);
+  assert.throws(() => cloneForWorker(naive), DetachedBufferError);
+
+  const backing = new Uint8Array([10, 20, 30, 40, 50, 60]);
+  const subView = new DataView(backing.buffer, 2, 3);
+  const clonedSub = cloneForWorker(subView);
+  assert.deepEqual(Array.from(clonedSub), [30, 40, 50]);
+  assert.equal(clonedSub.buffer instanceof ArrayBuffer, true);
+  assert.equal(isDetached(backing), false);
+
+  const sab = new SharedArrayBuffer(8);
+  const sabInts = new Int32Array(sab);
+  sabInts[0] = 0x11223344;
+  sabInts[1] = 0x55667788;
+  assert.equal(isDetached(sab), false);
+  const clonedSab = cloneForWorker(sabInts);
+  assert.equal(clonedSab.buffer instanceof ArrayBuffer, true);
+  assert.equal(clonedSab.byteLength, 8);
+
+  const safe = new Uint8Array(4096).fill(7);
+  const expectedSha = createHash("sha256").update(safe).digest("hex");
+  const pool = new WorkerTransferPool({ size: 2 });
+  try {
+    const out = await pool.processBuffer(safe);
+    assert.equal(out.sha256, expectedSha);
+    assert.equal(safe.byteLength, 4096);
+    assert.equal(isDetached(safe), false);
+
+    const sabOut = await pool.processBuffer(sabInts);
+    assert.equal(sabOut.byteLength, 8);
+    assert.equal(sabOut.sha256, createHash("sha256").update(clonedSab).digest("hex"));
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("WorkerTransferPool processes 16 concurrent buffers cleanly and exposes stats and Prometheus metrics", async () => {
+  const pool = new WorkerTransferPool({ size: 4 });
+  try {
+    const inputs = Array.from({ length: 16 }, (_, idx) => {
+      const buf = new Uint8Array(1024);
+      buf.fill(idx + 1);
+      return buf;
+    });
+    const results = await Promise.all(inputs.map((b) => pool.processBuffer(b)));
+    for (let i = 0; i < inputs.length; i += 1) {
+      const expected = createHash("sha256").update(inputs[i]).digest("hex");
+      assert.equal(results[i].sha256, expected);
+      assert.equal(results[i].stale, false);
+      assert.equal(inputs[i].byteLength, 1024);
+    }
+
+    const st = pool.stats();
+    assert.equal(st.poolSize, 4);
+    assert.equal(st.dispatched, 16);
+    assert.equal(st.completed, 16);
+    assert.equal(st.bytesTransferred, 16 * 1024);
+    assert.equal(st.activeWorkers, 0);
+    assert.equal(st.idleWorkers, 4);
+
+    const prom = pool.toPrometheusMetrics();
+    assert.match(prom, /worker_pool_completed_total 16/);
+    assert.match(prom, /worker_pool_bytes_transferred_total 16384/);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("RenderTokenFence and WorkerTransferPool latestOnly drop stale out-of-order completions", async () => {
+  const fence = new RenderTokenFence();
+  const t1 = fence.next();
+  const t2 = fence.next();
+  assert.equal(fence.isCurrent(t1), false);
+  assert.equal(fence.isCurrent(t2), true);
+  assert.throws(() => fence.assertCurrent(t1), /Stale worker completion ignored/);
+
+  const pool = new WorkerTransferPool({ size: 2 });
+  try {
+    const payload = new Uint8Array(2048).fill(9);
+    const slowJob = pool.processBuffer(payload, { delayMs: 45, latestOnly: true });
+    const fastJob = pool.processBuffer(payload, { delayMs: 5, latestOnly: true });
+    const [slowRes, fastRes] = await Promise.all([slowJob, fastJob]);
+
+    assert.equal(slowRes.stale, true);
+    assert.equal(slowRes.jobToken, 1);
+    assert.equal(slowRes.latestToken, 2);
+    assert.equal(fastRes.stale, false);
+    assert.equal(fastRes.jobToken, 2);
+    assert.equal(pool.stats().staleDropped, 1);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("buildStrictCspHeader, auditCspPolicy, summarizeCspViolation, and CspViolationTracker enforce strict worker CSP", () => {
+  const strictHeader = buildStrictCspHeader({
+    allowBlobWorker: true,
+    connectOrigins: ["https://api.example.test/v1/ignored-path"],
+    requireTrustedTypes: true,
+  });
+  assert.match(strictHeader, /worker-src 'self' blob:/);
+  assert.match(strictHeader, /connect-src 'self' https:\/\/api\.example\.test/);
+  assert.match(strictHeader, /require-trusted-types-for 'script'/);
+  assert.equal(auditCspPolicy(strictHeader).ok, true);
+
+  const leakyAudit = auditCspPolicy(
+    "default-src *; script-src 'self' 'unsafe-eval' 'unsafe-inline' data:",
+  );
+  assert.equal(leakyAudit.ok, false);
+  const rules = new Set(leakyAudit.findings.map((f) => f.rule));
+  assert.equal(rules.has("no-unsafe-eval"), true);
+  assert.equal(rules.has("no-unsafe-inline-script"), true);
+  assert.equal(rules.has("no-data-script-or-worker"), true);
+  assert.equal(rules.has("explicit-worker-src"), true);
+  assert.equal(rules.has("require-object-none"), true);
+  assert.equal(rules.has("require-base-uri"), true);
+  assert.equal(rules.has("require-frame-ancestors"), true);
+
+  const telemetry = summarizeCspViolation({
+    violatedDirective: "worker-src",
+    effectiveDirective: "worker-src",
+    blockedURI: "https://cdn.example.net/worker.js?token=secret123",
+    sourceFile: "https://app.example.test/main.js?v=9",
+    lineNumber: 42,
+  });
+  assert.equal(telemetry.blockedTarget, "https://cdn.example.net/worker.js");
+  assert.equal(telemetry.sourceFile, "https://app.example.test/main.js");
+  assert.equal(telemetry.lineNumber, 42);
+
+  const tracker = new CspViolationTracker({ maxEntries: 2 });
+  tracker.record({ effectiveDirective: "worker-src", blockedURI: "https://a.test/w.js?x=1", sourceFile: "https://app.test/a.js", lineNumber: 1 });
+  tracker.record({ effectiveDirective: "worker-src", blockedURI: "https://a.test/w.js?x=2", sourceFile: "https://app.test/a.js", lineNumber: 1 });
+  tracker.record({ effectiveDirective: "script-src", blockedURI: "eval", sourceFile: "https://app.test/b.js", lineNumber: 2 });
+  tracker.record({ effectiveDirective: "script-src", blockedURI: "inline", sourceFile: "https://app.test/c.js", lineNumber: 3 });
+  const snap = tracker.snapshot();
+  assert.equal(snap.totalEvents, 4);
+  assert.equal(snap.uniqueEntries, 2);
+});
+
+test("WorkerTransferPool enforces bounded maxQueue backpressure", async () => {
+  const pool = new WorkerTransferPool({ size: 1, maxQueue: 2 });
+  try {
+    const payload = new Uint8Array(512).fill(3);
+    const inFlight = pool.processBuffer(payload, { delayMs: 40 });
+    const q1 = pool.processBuffer(payload);
+    const q2 = pool.processBuffer(payload);
+    await assert.rejects(() => pool.processBuffer(payload), QueueFullError);
+
+    const done = await Promise.all([inFlight, q1, q2]);
+    assert.equal(done.length, 3);
+    assert.equal(pool.stats().completed, 3);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("AbortSignal cancels queued and in-flight jobs while keeping pool concurrency intact", async () => {
+  const pool = new WorkerTransferPool({ size: 1, maxQueue: 4 });
+  try {
+    const payload = new Uint8Array(1024).fill(5);
+    const inFlightCtrl = new AbortController();
+    const queuedCtrl = new AbortController();
+
+    const pActive = pool.processBuffer(payload, { delayMs: 120, signal: inFlightCtrl.signal });
+    const pQueued = pool.processBuffer(payload, { signal: queuedCtrl.signal });
+
+    queuedCtrl.abort();
+    await assert.rejects(() => pQueued, { name: "AbortError" });
+
+    inFlightCtrl.abort();
+    await assert.rejects(() => pActive, { name: "AbortError" });
+
+    const followUp = await pool.processBuffer(payload);
+    assert.equal(followUp.byteLength, 1024);
+    const st = pool.stats();
+    assert.equal(st.aborted, 2);
+    assert.equal(st.respawns, 1);
+    assert.equal(st.idleWorkers, 1);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("timeoutMs terminates stalled worker, rejects with WorkerTimeoutError, and respawns replacement", async () => {
+  const pool = new WorkerTransferPool({ size: 1 });
+  try {
+    const payload = new Uint8Array(1024).fill(11);
+    await assert.rejects(
+      () => pool.processBuffer(payload, { delayMs: 150, timeoutMs: 20 }),
+      WorkerTimeoutError,
+    );
+
+    const healthy = await pool.processBuffer(payload, { timeoutMs: 500 });
+    assert.equal(healthy.byteLength, 1024);
+    const st = pool.stats();
+    assert.equal(st.timedOut, 1);
+    assert.equal(st.respawns, 1);
+    assert.equal(st.completed, 1);
+  } finally {
+    await pool.destroy();
+  }
+});
+
+test("unexpected worker error respawns a healthy replacement without shrinking pool capacity", async () => {
+  const pool = new WorkerTransferPool({ size: 2 });
+  try {
+    const payload = new Uint8Array(2048).fill(13);
+    await assert.rejects(
+      () => pool.processBuffer(payload, { simulateError: true }),
+      /Simulated worker crash/,
+    );
+
+    const nextTwo = await Promise.all([
+      pool.processBuffer(payload),
+      pool.processBuffer(payload),
+    ]);
+    assert.equal(nextTwo.length, 2);
+    assert.equal(nextTwo[0].byteLength, 2048);
+    assert.equal(nextTwo[1].byteLength, 2048);
+
+    const st = pool.stats();
+    assert.equal(st.errors, 1);
+    assert.equal(st.respawns, 1);
+    assert.equal(st.idleWorkers, 2);
+  } finally {
+    await pool.destroy();
+  }
+});
